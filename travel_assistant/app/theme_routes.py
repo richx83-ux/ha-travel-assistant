@@ -156,6 +156,79 @@ def register_routes(_app, _templates, deps: dict):
             await db.commit()
         return {"ok": True}
 
+    @app.get("/api/settings/data-check")
+    async def api_settings_data_check():
+        """Find places with no map coordinates (missing latitude and/or longitude)."""
+        async with get_db() as db:
+            rows = await (await db.execute(
+                """SELECT l.id, l.name, l.city, l.postcode, l.address, l.url,
+                          l.latitude, l.longitude, t.name as theme_name
+                   FROM locations l
+                   LEFT JOIN themes t ON t.id = l.theme_id
+                   WHERE l.latitude IS NULL OR l.longitude IS NULL
+                   ORDER BY t.name COLLATE NOCASE, l.name COLLATE NOCASE"""
+            )).fetchall()
+        missing = [
+            {
+                "id": r["id"],
+                "name": r["name"] or "",
+                "city": r["city"] or "",
+                "postcode": r["postcode"] or "",
+                "address": r["address"] or "",
+                "url": r["url"] or "",
+                "theme_name": r["theme_name"] or "",
+                "latitude": r["latitude"],
+                "longitude": r["longitude"],
+            }
+            for r in rows
+        ]
+        return {"ok": True, "missing_locations": missing, "count": len(missing)}
+
+    @app.post("/api/settings/data-check/fix")
+    async def api_settings_data_check_fix():
+        """Try to fill missing coordinates from postcode, then place name."""
+        async with get_db() as db:
+            rows = await (await db.execute(
+                """SELECT id, name, city, postcode, latitude, longitude
+                   FROM locations
+                   WHERE latitude IS NULL OR longitude IS NULL
+                   ORDER BY id"""
+            )).fetchall()
+
+        fixed = 0
+        still = 0
+        for r in rows:
+            geo = {}
+            pc = (r["postcode"] or "").strip()
+            if pc and geocode_postcode:
+                geo = await geocode_postcode(pc) or {}
+            if not geo.get("latitude") and geocode_place_name:
+                q = ", ".join(x for x in [r["name"], r["city"]] if x)
+                if q:
+                    geo = await geocode_place_name(q) or {}
+            if geo.get("latitude") is not None and geo.get("longitude") is not None:
+                async with get_db() as db:
+                    await db.execute(
+                        """UPDATE locations SET
+                             latitude = COALESCE(latitude, ?),
+                             longitude = COALESCE(longitude, ?),
+                             city = CASE WHEN COALESCE(city, '') = '' THEN ? ELSE city END,
+                             updated_at = CURRENT_TIMESTAMP
+                           WHERE id = ?""",
+                        (
+                            geo.get("latitude"),
+                            geo.get("longitude"),
+                            geo.get("city") or "",
+                            r["id"],
+                        ),
+                    )
+                    await db.commit()
+                fixed += 1
+            else:
+                still += 1
+
+        return {"ok": True, "fixed": fixed, "still_missing": still, "checked": len(rows)}
+
     @app.post("/api/settings/home")
     async def api_settings_home(request: Request):
         body = await request.json()
