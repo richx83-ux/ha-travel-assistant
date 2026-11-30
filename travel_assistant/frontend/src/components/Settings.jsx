@@ -254,10 +254,35 @@ function DataTab({ base }) {
         </div>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {result?.last_fix && (
-          <p className="text-sm text-slate-500">
-            Fixed {result.last_fix.fixed || 0}
-            {(result.last_fix.still_missing || 0) > 0 ? `, ${result.last_fix.still_missing} still missing` : ''}.
-          </p>
+          <div className="space-y-2">
+            <p className="text-sm text-slate-500">
+              Fixed {result.last_fix.fixed || 0}
+              {(result.last_fix.still_missing || 0) > 0 ? `, ${result.last_fix.still_missing} still missing` : ''}.
+            </p>
+            {(result.last_fix.details || []).length > 0 && (
+              <ul className="divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                {result.last_fix.details.map((d) => (
+                  <li key={d.id} className="px-3 py-2 bg-white dark:bg-slate-900 text-sm space-y-1">
+                    <div className="font-medium">
+                      {d.name || `Place #${d.id}`}
+                      <span className={`ml-2 text-xs ${d.fixed ? 'text-emerald-600' : 'text-amber-600'}`}>
+                        {d.fixed ? `fixed via ${d.source}` : 'not fixed'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Postcode: {d.postcode || '(none)'}
+                      {d.postcode_query ? ` → queried as ${d.postcode_query}` : ''}
+                    </div>
+                    {d.postcodes_io && (
+                      <pre className="text-[10px] leading-snug bg-slate-50 dark:bg-slate-800 rounded p-2 overflow-x-auto whitespace-pre-wrap break-all">
+                        {JSON.stringify(d.postcodes_io, null, 2)}
+                      </pre>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         )}
         {result && !busy && (
           <div className="space-y-2">
@@ -274,7 +299,11 @@ function DataTab({ base }) {
                       <div className="font-medium">{p.name || `Place #${p.id}`}</div>
                       <div className="text-xs text-slate-500">
                         {[p.theme_name, p.city, p.postcode].filter(Boolean).join(' · ') || 'No address details'}
+                        {p.postcode && p.postcode_normalised && p.postcode !== p.postcode_normalised
+                          ? ` → ${p.postcode_normalised}`
+                          : ''}
                         {!p.postcode ? ' · no postcode' : ''}
+                        {` · lat=${p.latitude ?? 'null'} lon=${p.longitude ?? 'null'}`}
                       </div>
                     </li>
                   ))}

@@ -3,9 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Optional
+
+
+def _normalise_postcode(postcode: str) -> str:
+    """Uppercase and strip all whitespace (postcodes.io prefers LE157AF over LE15 7AF)."""
+    return re.sub(r"\s+", "", (postcode or "").strip().upper())
+
 
 def _http_get_json(url: str, timeout: float = 10.0):
     try:
@@ -14,6 +22,30 @@ def _http_get_json(url: str, timeout: float = 10.0):
             return json.loads(resp.read().decode())
     except Exception:
         return None
+
+
+def _http_get_json_capture(url: str, timeout: float = 10.0) -> dict:
+    """Like _http_get_json but always returns a dict, including HTTP error bodies."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "TravelAssistant/1.0 (Home Assistant add-on)"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode())
+            if isinstance(body, dict):
+                return body
+            return {"status": 200, "result": body}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "ignore")
+        try:
+            body = json.loads(raw) if raw else {}
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        body.setdefault("status", e.code)
+        body.setdefault("error", raw[:300] or str(e))
+        return body
+    except Exception as e:
+        return {"status": 0, "error": str(e)}
 
 
 def _http_post_json(url: str, payload: dict, timeout: float = 30.0) -> Optional[dict]:
@@ -31,14 +63,29 @@ def _http_post_json(url: str, payload: dict, timeout: float = 30.0) -> Optional[
 
 
 async def geocode_postcode(postcode: str) -> dict:
-    empty = {"latitude": None, "longitude": None, "region": None, "county": None, "country": "United Kingdom"}
-    if not postcode or not postcode.strip():
+    empty = {
+        "latitude": None,
+        "longitude": None,
+        "region": None,
+        "county": None,
+        "country": "United Kingdom",
+        "query": "",
+        "query_original": postcode or "",
+        "postcodes_io": None,
+    }
+    if not postcode or not str(postcode).strip():
         return empty
-    pc = postcode.strip().replace(" ", "")
+    original = str(postcode).strip()
+    pc = _normalise_postcode(original)
     url = f"https://api.postcodes.io/postcodes/{urllib.parse.quote(pc)}"
-    result = await asyncio.to_thread(_http_get_json, url)
+    result = await asyncio.to_thread(_http_get_json_capture, url)
     if not result or result.get("status") != 200:
-        return empty
+        return {
+            **empty,
+            "query": pc,
+            "query_original": original,
+            "postcodes_io": result,
+        }
     r = result.get("result") or {}
     return {
         "latitude": r.get("latitude"),
@@ -46,12 +93,27 @@ async def geocode_postcode(postcode: str) -> dict:
         "region": r.get("region") or r.get("european_electoral_region"),
         "county": r.get("admin_county") or r.get("admin_district"),
         "country": r.get("country") or "United Kingdom",
+        "query": pc,
+        "query_original": original,
+        "postcodes_io": result,
     }
 
 
 async def geocode_postcodes_bulk(postcodes: list[str]) -> dict[str, dict]:
     out: dict[str, dict] = {}
-    clean = [pc.strip() for pc in postcodes if pc and pc.strip()]
+    # Always query without spaces; keep original keys for callers that still look up spaced forms
+    clean = []
+    originals: dict[str, str] = {}
+    for pc in postcodes:
+        if not pc or not str(pc).strip():
+            continue
+        original = str(pc).strip()
+        key = _normalise_postcode(original)
+        if not key:
+            continue
+        if key not in originals:
+            clean.append(key)
+            originals[key] = original
     for i in range(0, len(clean), 100):
         batch = clean[i : i + 100]
         result = await asyncio.to_thread(
@@ -69,9 +131,17 @@ async def geocode_postcodes_bulk(postcodes: list[str]) -> dict[str, dict]:
                     "region": res.get("region") or res.get("european_electoral_region"),
                     "county": res.get("admin_county") or res.get("admin_district"),
                     "country": res.get("country") or "United Kingdom",
+                    "query": _normalise_postcode(query),
+                    "query_original": originals.get(_normalise_postcode(query), query),
+                    "postcodes_io": {"status": 200, "result": res},
                 }
-                out[query.upper().replace(" ", "")] = info
+                key = _normalise_postcode(query)
+                out[key] = info
                 out[query.strip().upper()] = info
+                spaced = originals.get(key)
+                if spaced:
+                    out[spaced.upper()] = info
+                    out[spaced.upper().replace(" ", "")] = info
     return out
 
 
