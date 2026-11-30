@@ -35,8 +35,8 @@ const PAGES = [
     description: 'Used by the AI trip planner. Get a key from console.x.ai.',
   },
   {
-    id: 'export', group: 'App', label: 'Export data',
-    description: 'Download every theme, place, trip and setting as one JSON file.',
+    id: 'data', group: 'App', label: 'Data',
+    description: 'Export a backup, or check for places that are missing a map location.',
   },
 ]
 
@@ -180,10 +180,110 @@ export default function Settings({ base = '', onAccent }) {
         )}
         {page.id === 'appearance' && <AppearanceTab ui={data.ui} onSave={saveUi} saving={saving} />}
         {page.id === 'apikey' && <ApiKeySection ui={data.ui} onSave={saveUi} saving={saving} />}
-        {page.id === 'export' && (
-          <a href={base + '/settings/export'} className="inline-block px-4 py-2 bg-brand-600 text-white text-sm rounded-lg">Export all data</a>
-        )}
+        {page.id === 'data' && <DataTab base={base} />}
       </main>
+    </div>
+  )
+}
+
+function DataTab({ base }) {
+  const [busy, setBusy] = useState(false)
+  const [fixBusy, setFixBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState(null)
+
+  const runCheck = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      const r = await fetch(base + '/api/settings/data-check')
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(d.detail || `Check failed (${r.status})`)
+      setResult(d)
+    } catch (e) {
+      setError(e.message || 'Check failed')
+      setResult(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const fixMissing = async () => {
+    setFixBusy(true)
+    setError('')
+    try {
+      const r = await fetch(base + '/api/settings/data-check/fix', { method: 'POST' })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(d.detail || `Fix failed (${r.status})`)
+      // Re-run the check so the list is current
+      const check = await fetch(base + '/api/settings/data-check')
+      const next = await check.json().catch(() => ({}))
+      if (check.ok) setResult({ ...next, last_fix: d })
+      else setResult((prev) => ({ ...(prev || {}), last_fix: d }))
+    } catch (e) {
+      setError(e.message || 'Fix failed')
+    } finally {
+      setFixBusy(false)
+    }
+  }
+
+  const missing = result?.missing_locations || []
+
+  return (
+    <div className="space-y-6">
+      <section className="space-y-2">
+        <h3 className="text-sm font-semibold">Export</h3>
+        <p className="text-sm text-slate-500">Download every theme, place, trip and setting as one JSON file.</p>
+        <a href={base + '/settings/export'} className="inline-block px-4 py-2 bg-brand-600 text-white text-sm rounded-lg">Export all data</a>
+      </section>
+
+      <section className="space-y-3 border-t border-slate-200 dark:border-slate-700 pt-4">
+        <h3 className="text-sm font-semibold">Data check</h3>
+        <p className="text-sm text-slate-500">
+          Find places with no map coordinates. Fix tries postcode or name lookup for those places.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={runCheck} disabled={busy || fixBusy}>
+            {busy ? 'Checking…' : 'Check data'}
+          </Button>
+          {missing.length > 0 && (
+            <Button variant="secondary" onClick={fixMissing} disabled={busy || fixBusy}>
+              {fixBusy ? 'Fixing…' : `Fix ${missing.length} missing location${missing.length === 1 ? '' : 's'}`}
+            </Button>
+          )}
+        </div>
+        {error && <p className="text-sm text-red-500">{error}</p>}
+        {result?.last_fix && (
+          <p className="text-sm text-slate-500">
+            Fixed {result.last_fix.fixed || 0}
+            {(result.last_fix.still_missing || 0) > 0 ? `, ${result.last_fix.still_missing} still missing` : ''}.
+          </p>
+        )}
+        {result && !busy && (
+          <div className="space-y-2">
+            {missing.length === 0 ? (
+              <p className="text-sm text-emerald-600 dark:text-emerald-400">All places have a location.</p>
+            ) : (
+              <>
+                <p className="text-sm text-amber-700 dark:text-amber-300">
+                  {missing.length} place{missing.length === 1 ? '' : 's'} missing a location
+                </p>
+                <ul className="divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                  {missing.map((p) => (
+                    <li key={p.id} className="px-3 py-2 bg-white dark:bg-slate-900 text-sm">
+                      <div className="font-medium">{p.name || `Place #${p.id}`}</div>
+                      <div className="text-xs text-slate-500">
+                        {[p.theme_name, p.city, p.postcode].filter(Boolean).join(' · ') || 'No address details'}
+                        {!p.postcode ? ' · no postcode' : ''}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+        )}
+      </section>
     </div>
   )
 }
