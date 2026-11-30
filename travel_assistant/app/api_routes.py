@@ -1823,29 +1823,35 @@ def register_routes(_app, _templates, deps: dict):
 
 
 
-    @app.post("/api/categories/{category_id}/from-link")
-    async def api_category_from_link(request: Request, category_id: int):
-        """Create a place from a shared link. Best effort extraction."""
-        import re
+    async def _scrape_place_from_url(url: str, *, require_name: bool = True) -> dict:
+        """Shared Add/Update-from-link scrape: name, address bits, notes, website, images."""
         from urllib.parse import urlparse, parse_qs, unquote
-        body = await request.json()
-        url = (body.get("url") or "").strip()
+
+        url = (url or "").strip()
         if not url:
             raise HTTPException(status_code=400, detail="URL required")
+
         name = ""
         postcode = ""
         city = ""
+        address = ""
         notes = ""
         website = url
-        parsed = urlparse(url)
-        qs = parse_qs(parsed.query)
+
         def looks_like_coords(s):
             return bool(re.match(r"^-?\d+(\.\d+)?[,\s]+-?\d+(\.\d+)?$", (s or "").strip()))
+
+        parsed = urlparse(url)
+        qs = parse_qs(parsed.query)
         if qs.get("q") and not looks_like_coords(unquote(qs["q"][0])):
             name = unquote(qs["q"][0]).replace("+", " ")
+
         text = ""
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; TravelAssistant/1.0)"})
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; TravelAssistant/1.0)"},
+            )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 final = resp.geturl()
                 website = final
@@ -1864,52 +1870,105 @@ def register_routes(_app, _templates, deps: dict):
             pm = re.search(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", text)
             if pm:
                 postcode = pm.group(1)
+            if not notes:
+                m = re.search(
+                    r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)',
+                    text,
+                    re.I,
+                )
+                if not m:
+                    m = re.search(
+                        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)',
+                        text,
+                        re.I,
+                    )
+                if m:
+                    notes = re.sub(r"\s+", " ", m.group(1)).strip()[:400]
         except Exception:
             pass
+
         grok_error = ""
-        if not name or name.lower() in ("google search", "share.google") or looks_like_coords(name):
-            key = grok_key()
+        need_grok = (
+            not name
+            or name.lower() in ("google search", "share.google")
+            or looks_like_coords(name)
+            or not (postcode or city or notes)
+        )
+        if need_grok:
+            key = grok_key() if callable(grok_key) else None
             if not key:
                 grok_error = "No API key found in the add-on configuration"
             else:
                 try:
-                    import json as _json
                     prompt = (
-                        "A user shared this link to add a place. Identify the place. "
+                        "A user shared this link to add or update a place. Identify the place. "
                         "Reply with JSON only, no markdown: "
                         '{"name":"","postcode":"","city":"","address":"","website":"","notes":""}. '
+                        "notes should be 1-2 short sentences. "
                         "Link: " + url + " Page text: " + (text[:3000] or "(none)")
                     )
-                    payload = _json.dumps({
+                    payload = json.dumps({
                         "model": "grok-4.7",
+                        "reasoning_effort": "low",
+                        "response_format": {"type": "json_object"},
                         "messages": [{"role": "user", "content": prompt}],
                     }).encode()
-                    req = urllib.request.Request(
-                        "https://api.x.ai/v1/chat/completions",
-                        data=payload,
-                        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-                    )
-                    with urllib.request.urlopen(req, timeout=40) as resp:
-                        data = _json.loads(resp.read().decode())
+
+                    def _call():
+                        req = urllib.request.Request(
+                            "https://api.x.ai/v1/chat/completions",
+                            data=payload,
+                            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+                        )
+                        with urllib.request.urlopen(req, timeout=40) as resp:
+                            return json.loads(resp.read().decode())
+
+                    data = await asyncio.to_thread(_call)
                     content_text = data["choices"][0]["message"]["content"]
                     jm = re.search(r"\{.*\}", content_text, re.S)
                     if jm:
-                        info = _json.loads(jm.group(0))
+                        info = json.loads(jm.group(0))
                         name = (info.get("name") or "").strip() or name
-                        postcode = info.get("postcode") or postcode
-                        city = info.get("city") or city
-                        notes = info.get("notes") or notes
-                        website = info.get("website") or website
+                        postcode = (info.get("postcode") or "").strip() or postcode
+                        city = (info.get("city") or "").strip() or city
+                        address = (info.get("address") or "").strip() or address
+                        notes = (info.get("notes") or "").strip() or notes
+                        website = (info.get("website") or "").strip() or website
                     else:
                         grok_error = "Grok reply had no place JSON"
                 except Exception as e:
                     grok_error = "Grok call failed: " + str(e)
-        if not name or name.lower() in ("google search", "share.google"):
+
+        if require_name and (not name or name.lower() in ("google search", "share.google")):
             detail = "Could not read a name from that link"
             if grok_error:
                 detail += ". " + grok_error
             raise HTTPException(status_code=400, detail=detail)
-        geo = await geocode_postcode(postcode) if postcode else {}
+
+        images = _extract_page_images(text, website)
+        return {
+            "name": name,
+            "postcode": postcode,
+            "city": city,
+            "address": address,
+            "notes": notes,
+            "website": website,
+            "url": website,
+            "images": images,
+            "grok_error": grok_error,
+        }
+
+    @app.post("/api/categories/{category_id}/from-link")
+    async def api_category_from_link(request: Request, category_id: int):
+        """Create a place from a shared link. Best effort extraction."""
+        body = await request.json()
+        scraped = await _scrape_place_from_url((body.get("url") or "").strip(), require_name=True)
+        postcode = scraped.get("postcode") or ""
+        city = scraped.get("city") or ""
+        notes = scraped.get("notes") or ""
+        website = scraped.get("website") or scraped.get("url") or ""
+        name = scraped.get("name") or ""
+        geo = await geocode_postcode(postcode) if postcode and geocode_postcode else {}
         async with get_db() as db:
             cursor = await db.execute(
                 """INSERT INTO locations (theme_id, name, postcode, city, latitude, longitude, url, notes)
@@ -1917,8 +1976,82 @@ def register_routes(_app, _templates, deps: dict):
                 (category_id, name, postcode, city, geo.get("latitude"), geo.get("longitude"), website, notes),
             )
             await db.commit()
-            images = _extract_page_images(text, website)
-            return {"ok": True, "id": cursor.lastrowid, "name": name, "postcode": postcode, "images": images}
+            return {
+                "ok": True,
+                "id": cursor.lastrowid,
+                "name": name,
+                "postcode": postcode,
+                "images": scraped.get("images") or [],
+            }
+
+    @app.post("/api/places/{place_id}/from-url")
+    async def api_place_from_url(request: Request, place_id: int):
+        """Refresh an existing place from a URL (same scrape as Add from link); ask UI to pick a picture."""
+        body = await request.json()
+        async with get_db() as db:
+            row = await (await db.execute(
+                "SELECT id, name, postcode, city, address, notes, url, latitude, longitude FROM locations WHERE id = ?",
+                (place_id,),
+            )).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Place not found")
+            existing = dict(row)
+
+        url = (body.get("url") or existing.get("url") or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="Paste a website or Google link first")
+
+        scraped = await _scrape_place_from_url(url, require_name=False)
+        postcode = (scraped.get("postcode") or "").strip() or (existing.get("postcode") or "")
+        city = (scraped.get("city") or "").strip() or (existing.get("city") or "")
+        address = (scraped.get("address") or "").strip() or (existing.get("address") or "")
+        notes = (scraped.get("notes") or "").strip() or (existing.get("notes") or "")
+        website = (scraped.get("website") or scraped.get("url") or url).strip()
+        # Keep the saved place name unless it was blank
+        name = (existing.get("name") or "").strip() or (scraped.get("name") or "").strip()
+
+        geo = {}
+        if postcode and geocode_postcode and not existing.get("latitude"):
+            geo = await geocode_postcode(postcode) or {}
+
+        async with get_db() as db:
+            await db.execute(
+                """UPDATE locations SET
+                     name = ?,
+                     postcode = ?,
+                     city = ?,
+                     address = CASE WHEN COALESCE(?, '') != '' THEN ? ELSE address END,
+                     notes = ?,
+                     url = ?,
+                     latitude = COALESCE(latitude, ?),
+                     longitude = COALESCE(longitude, ?),
+                     updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (
+                    name,
+                    postcode,
+                    city,
+                    address, address,
+                    notes,
+                    website,
+                    geo.get("latitude"),
+                    geo.get("longitude"),
+                    place_id,
+                ),
+            )
+            await db.commit()
+
+        return {
+            "ok": True,
+            "id": place_id,
+            "name": name,
+            "postcode": postcode,
+            "city": city,
+            "address": address,
+            "notes": notes,
+            "url": website,
+            "images": scraped.get("images") or [],
+        }
 
     @app.post("/api/categories/{category_id}/places")
     async def api_category_add_place(request: Request, category_id: int):

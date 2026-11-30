@@ -25,6 +25,9 @@ export default function PlaceDetail({ place, onClose, onSaved, footer = null }) 
   const [form, setForm] = useState({ ...place })
   const [saving, setSaving] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const [fromUrlBusy, setFromUrlBusy] = useState(false)
+  const [fromUrlMsg, setFromUrlMsg] = useState('')
+  const [fromUrlImages, setFromUrlImages] = useState([])
   const fileRef = useRef(null)
 
   // Always load the full place by id so trip stops and lists show the same details
@@ -115,8 +118,75 @@ export default function PlaceDetail({ place, onClose, onSaved, footer = null }) 
     onClose()
   }
 
+  const updateFromUrl = async () => {
+    const id = form.id || place.id
+    const url = (form.url || '').trim()
+    if (!id) return
+    if (!url) {
+      setFromUrlMsg('Paste a website or Google link in Website first')
+      return
+    }
+    setFromUrlBusy(true)
+    setFromUrlMsg('')
+    setFromUrlImages([])
+    const base = (window.TA_BASE || window.location.pathname.replace(/\/react.*$/, '') || '') || ''
+    try {
+      const res = await fetch(base + '/api/places/' + id + '/from-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      })
+      const d = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(d.detail || `Update failed (${res.status})`)
+      setForm((f) => ({
+        ...f,
+        name: d.name || f.name,
+        postcode: d.postcode || f.postcode,
+        city: d.city || f.city,
+        address: d.address || f.address,
+        notes: d.notes || f.notes,
+        url: d.url || f.url,
+      }))
+      setFromUrlImages(d.images || [])
+      setFromUrlMsg(
+        (d.images || []).length
+          ? 'Updated from link — choose a picture'
+          : 'Updated from link (no pictures found)',
+      )
+      setEditTab((d.images || []).length ? 'images' : 'info')
+      window.dispatchEvent(new Event('ta-data-changed'))
+    } catch (e) {
+      setFromUrlMsg(e.message || 'Could not read that link')
+    } finally {
+      setFromUrlBusy(false)
+    }
+  }
+
+  const pickFromUrlImage = async (src) => {
+    const id = form.id || place.id
+    if (!id || !src) return
+    const base = (window.TA_BASE || window.location.pathname.replace(/\/react.*$/, '') || '') || ''
+    try {
+      const res = await fetch(base + '/api/places/' + id, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_url: src }),
+      })
+      if (!res.ok) throw new Error('Could not save picture')
+      setForm((f) => ({ ...f, image_url: src }))
+      setFromUrlImages([])
+      setFromUrlMsg('Picture saved')
+      onSaved && onSaved({ ...place, ...form, image_url: src })
+      window.dispatchEvent(new Event('ta-data-changed'))
+    } catch (e) {
+      setFromUrlMsg(e.message || 'Could not save picture')
+    }
+  }
+
   const cancel = () => {
     setForm({ ...place })
+    setFromUrlImages([])
+    setFromUrlMsg('')
     setEditing(false)
   }
 
@@ -223,6 +293,16 @@ export default function PlaceDetail({ place, onClose, onSaved, footer = null }) 
                   </label>
                   <Field label="Notes" editing={true} value={form.notes} onChange={(v) => set('notes', v)} multiline />
                   <Field label="Website" editing={true} value={form.url} onChange={(v) => set('url', v)} />
+                  <div className="space-y-2 border border-slate-200 dark:border-slate-700 rounded-lg p-2">
+                    <div className="text-xs font-medium text-slate-500">Update from URL</div>
+                    <p className="text-xs text-slate-400">
+                      Uses the Website link above (Google Maps or hotel site) to refresh notes, address and pictures.
+                    </p>
+                    <Button variant="secondary" type="button" onClick={updateFromUrl} disabled={fromUrlBusy || !(form.url || '').trim()}>
+                      {fromUrlBusy ? 'Updating…' : 'Update from URL'}
+                    </Button>
+                    {fromUrlMsg && <p className="text-xs text-slate-500">{fromUrlMsg}</p>}
+                  </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     <Field label="Opening hours" editing={true} value={form.opening_hours} onChange={(v) => set('opening_hours', v)} />
                     <Field label="Visit duration (mins)" editing={true} value={form.visit_duration_mins} onChange={(v) => set('visit_duration_mins', v)} />
@@ -288,7 +368,7 @@ export default function PlaceDetail({ place, onClose, onSaved, footer = null }) 
               )}
 
               {editTab === 'images' && (
-                <div className="text-sm">
+                <div className="text-sm space-y-3">
                   <ImageUpload
                     value={form.image_url || ''}
                     uploadUrl={((window.TA_BASE || window.location.pathname.replace(/\/react.*$/, '') || '') || '') + '/api/places/' + place.id + '/image'}
@@ -301,6 +381,26 @@ export default function PlaceDetail({ place, onClose, onSaved, footer = null }) 
                     }}
                     label="Place image"
                   />
+                  {fromUrlImages.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-xs text-slate-500">Choose a picture from the link</div>
+                      <div className="grid grid-cols-5 gap-2">
+                        {fromUrlImages.map((src) => (
+                          <button
+                            key={src}
+                            type="button"
+                            onClick={() => pickFromUrlImage(src)}
+                            className={`rounded overflow-hidden border-2 ${
+                              form.image_url === src ? 'border-teal-600' : 'border-transparent hover:border-slate-300'
+                            }`}
+                          >
+                            <img src={src} alt="" className="w-full h-14 object-cover" />
+                          </button>
+                        ))}
+                      </div>
+                      {fromUrlMsg && <p className="text-xs text-slate-500">{fromUrlMsg}</p>}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
