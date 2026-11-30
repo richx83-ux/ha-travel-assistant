@@ -379,6 +379,219 @@ def _best_place_match(query: str, catalogue: list[dict], *, prefer_hotel: bool =
     return _place_card_fields(best) if best else None
 
 
+def _extract_page_images(html: str, website: str) -> list[str]:
+    """Pull candidate picture URLs from a page (og:image first), same as Add from link."""
+    import urllib.parse
+
+    images: list[str] = []
+    text = html or ""
+    for src in re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', text, re.I):
+        if src.startswith("//"):
+            src = "https:" + src
+        elif src.startswith("/") and website:
+            src = urllib.parse.urljoin(website, src)
+        if (
+            src.startswith("http")
+            and src not in images
+            and not any(x in src.lower() for x in ("logo", "icon", "sprite", "pixel", "1x1"))
+        ):
+            images.append(src)
+        if len(images) >= 10:
+            break
+    og = re.search(
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
+        text,
+        re.I,
+    )
+    if og:
+        src = og.group(1)
+        if src.startswith("//"):
+            src = "https:" + src
+        elif src.startswith("/") and website:
+            src = urllib.parse.urljoin(website, src)
+        if src.startswith("http") and src not in images:
+            images.insert(0, src)
+    return images[:10]
+
+
+def _fetch_page_html(url: str, timeout: float = 15.0) -> tuple[str, str]:
+    """Fetch a page; return (html_text, final_url). Empty on failure."""
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; TravelAssistant/1.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final = resp.geturl() or url
+            text = resp.read().decode("utf-8", "ignore")
+            return text, final
+    except Exception:
+        return "", url or ""
+
+
+async def _wikipedia_place_info(name: str) -> dict:
+    """Best-effort description + thumbnail from Wikipedia."""
+    import urllib.parse
+
+    info = {"description": "", "image_url": ""}
+    if not name or not _http_get_json:
+        return info
+    try:
+        q = urllib.parse.quote(name)
+        data = await asyncio.to_thread(
+            _http_get_json,
+            f"https://en.wikipedia.org/api/rest_v1/page/summary/{q}",
+        )
+        if isinstance(data, dict) and data.get("title"):
+            info["description"] = (data.get("extract") or "")[:400]
+            thumb = (data.get("thumbnail") or {}).get("source") or (data.get("originalimage") or {}).get("source")
+            if thumb:
+                info["image_url"] = thumb
+        if not info["description"]:
+            found = await asyncio.to_thread(
+                _http_get_json,
+                f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q}&format=json&srlimit=1",
+            )
+            hits = ((found or {}).get("query") or {}).get("search") or []
+            if hits:
+                title = urllib.parse.quote(hits[0]["title"].replace(" ", "_"))
+                page = await asyncio.to_thread(
+                    _http_get_json,
+                    f"https://en.wikipedia.org/api/rest_v1/page/summary/{title}",
+                )
+                if isinstance(page, dict):
+                    info["description"] = (page.get("extract") or "")[:400]
+                    thumb = (page.get("thumbnail") or {}).get("source")
+                    if thumb:
+                        info["image_url"] = thumb
+    except Exception:
+        pass
+    return info
+
+
+async def _grok_identify_place(name: str, city: str = "", postcode: str = "") -> dict:
+    """Ask Grok for website + short notes + address bits for a named place (hotel etc.)."""
+    key = grok_key() if callable(grok_key) else None
+    if not key or not (name or "").strip():
+        return {}
+    hint = ", ".join(x for x in [name, city, postcode] if x)
+    prompt = (
+        "Identify this place for a travel app. Prefer the official website. "
+        "Reply with JSON only, no markdown: "
+        '{"name":"","postcode":"","city":"","address":"","website":"","notes":""}. '
+        "notes should be 1-2 short sentences. Place: " + hint
+    )
+    try:
+        payload = json.dumps({
+            "model": "grok-4.7",
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode()
+
+        def _call():
+            req = urllib.request.Request(
+                "https://api.x.ai/v1/chat/completions",
+                data=payload,
+                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=40) as resp:
+                return json.loads(resp.read().decode())
+
+        data = await asyncio.to_thread(_call)
+        content_text = data["choices"][0]["message"]["content"]
+        jm = re.search(r"\{.*\}", content_text, re.S)
+        if not jm:
+            return {}
+        info = json.loads(jm.group(0))
+        if not isinstance(info, dict):
+            return {}
+        return {
+            "name": (info.get("name") or "").strip(),
+            "postcode": (info.get("postcode") or "").strip(),
+            "city": (info.get("city") or "").strip(),
+            "address": (info.get("address") or "").strip(),
+            "website": (info.get("website") or info.get("url") or "").strip(),
+            "notes": (info.get("notes") or "").strip(),
+        }
+    except Exception:
+        return {}
+
+
+async def _lookup_place_like_from_link(
+    name: str,
+    *,
+    city: str = "",
+    postcode: str = "",
+    url: str = "",
+) -> dict:
+    """
+    Same enrichment as Add from link, but starting from a place name when needed:
+    resolve a website (via Grok), scrape notes/pictures, Wikipedia as fallback.
+    """
+    out = {
+        "url": (url or "").strip(),
+        "notes": "",
+        "postcode": (postcode or "").strip(),
+        "city": (city or "").strip(),
+        "address": "",
+        "image_url": "",
+        "images": [],
+    }
+    if not (name or "").strip() and not out["url"]:
+        return out
+
+    identified = {}
+    if not out["url"] or not out["postcode"] or not out["city"]:
+        identified = await _grok_identify_place(name, out["city"], out["postcode"])
+        if identified.get("website") and not out["url"]:
+            out["url"] = identified["website"]
+        if identified.get("postcode") and not out["postcode"]:
+            out["postcode"] = identified["postcode"]
+        if identified.get("city") and not out["city"]:
+            out["city"] = identified["city"]
+        if identified.get("address"):
+            out["address"] = identified["address"]
+        if identified.get("notes"):
+            out["notes"] = identified["notes"]
+
+    html = ""
+    if out["url"]:
+        html, final = await asyncio.to_thread(_fetch_page_html, out["url"])
+        if final:
+            out["url"] = final
+        if html:
+            out["images"] = _extract_page_images(html, out["url"])
+            if out["images"]:
+                out["image_url"] = out["images"][0]
+            if not out["notes"]:
+                # Prefer og:description / meta description when Grok gave nothing
+                m = re.search(
+                    r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)',
+                    html,
+                    re.I,
+                )
+                if not m:
+                    m = re.search(
+                        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)',
+                        html,
+                        re.I,
+                    )
+                if m:
+                    out["notes"] = re.sub(r"\s+", " ", m.group(1)).strip()[:400]
+
+    if not out["image_url"] or not out["notes"]:
+        wiki = await _wikipedia_place_info(name)
+        if wiki.get("description") and not out["notes"]:
+            out["notes"] = wiki["description"]
+        if wiki.get("image_url") and not out["image_url"]:
+            out["image_url"] = wiki["image_url"]
+            if wiki["image_url"] not in out["images"]:
+                out["images"].insert(0, wiki["image_url"])
+
+    return out
+
+
 def register_routes(_app, _templates, deps: dict):
     global app, templates, get_db, save_upload, get_base, redirect
     global geocode_postcode, geocode_postcodes_bulk, geocode_place_name
@@ -1440,6 +1653,26 @@ def register_routes(_app, _templates, deps: dict):
                             (geo.get("latitude"), geo.get("longitude"), pc, city or geo.get("city") or "", place_id),
                         )
                 else:
+                    # New hotels go through the same lookup as Add from link
+                    # (website + notes + pictures) so the place card is complete.
+                    website = (p.get("url") or "").strip()
+                    image_url = (p.get("image_url") or "").strip()
+                    if is_hotel and (not image_url or not website or not notes or not pc):
+                        looked = await _lookup_place_like_from_link(
+                            name, city=city, postcode=pc, url=website
+                        )
+                        if looked.get("url") and not website:
+                            website = looked["url"]
+                        if looked.get("image_url") and not image_url:
+                            image_url = looked["image_url"]
+                        if looked.get("postcode") and not pc:
+                            pc = looked["postcode"]
+                        if looked.get("city") and not city:
+                            city = looked["city"]
+                        if looked.get("notes"):
+                            notes = (notes + "\n" + looked["notes"]).strip() if notes else looked["notes"]
+                            notes = notes[:500]
+
                     geo = {}
                     if pc and geocode_postcode:
                         geo = await geocode_postcode(pc) or {}
@@ -1447,8 +1680,9 @@ def register_routes(_app, _templates, deps: dict):
                         q = ", ".join(x for x in [name, city] if x)
                         geo = await geocode_place_name(q) or {}
                     cur = await db.execute(
-                        """INSERT INTO locations (theme_id, name, postcode, city, latitude, longitude, notes)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        """INSERT INTO locations
+                           (theme_id, name, postcode, city, latitude, longitude, notes, url, image_url)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             theme_id,
                             name,
@@ -1457,6 +1691,8 @@ def register_routes(_app, _templates, deps: dict):
                             geo.get("latitude"),
                             geo.get("longitude"),
                             notes,
+                            website,
+                            image_url,
                         ),
                     )
                     place_id = cur.lastrowid
@@ -1666,20 +1902,8 @@ def register_routes(_app, _templates, deps: dict):
                 (category_id, name, postcode, city, geo.get("latitude"), geo.get("longitude"), website, notes),
             )
             await db.commit()
-            images = []
-            for src in re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', text, re.I):
-                if src.startswith("//"):
-                    src = "https:" + src
-                elif src.startswith("/"):
-                    src = urllib.parse.urljoin(website, src)
-                if src.startswith("http") and src not in images and not any(x in src.lower() for x in ["logo", "icon", "sprite", "pixel", "1x1"]):
-                    images.append(src)
-                if len(images) >= 10:
-                    break
-            og = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', text, re.I)
-            if og and og.group(1) not in images:
-                images.insert(0, og.group(1))
-            return {"ok": True, "id": cursor.lastrowid, "name": name, "postcode": postcode, "images": images[:10]}
+            images = _extract_page_images(text, website)
+            return {"ok": True, "id": cursor.lastrowid, "name": name, "postcode": postcode, "images": images}
 
     @app.post("/api/categories/{category_id}/places")
     async def api_category_add_place(request: Request, category_id: int):
