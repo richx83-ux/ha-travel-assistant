@@ -190,6 +190,7 @@ export default function Settings({ base = '', onAccent }) {
 function DataTab({ base }) {
   const [busy, setBusy] = useState(false)
   const [fixBusy, setFixBusy] = useState(false)
+  const [grokBusy, setGrokBusy] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState(null)
   const [viewPlace, setViewPlace] = useState(null)
@@ -210,22 +211,37 @@ function DataTab({ base }) {
     }
   }
 
+  const applyFixResult = async (endpoint, label) => {
+    const r = await fetch(base + endpoint, { method: 'POST' })
+    const d = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error(d.detail || `${label} failed (${r.status})`)
+    const check = await fetch(base + '/api/settings/data-check')
+    const next = await check.json().catch(() => ({}))
+    if (check.ok) setResult({ ...next, last_fix: d })
+    else setResult((prev) => ({ ...(prev || {}), last_fix: d }))
+  }
+
   const fixMissing = async () => {
     setFixBusy(true)
     setError('')
     try {
-      const r = await fetch(base + '/api/settings/data-check/fix', { method: 'POST' })
-      const d = await r.json().catch(() => ({}))
-      if (!r.ok) throw new Error(d.detail || `Fix failed (${r.status})`)
-      // Re-run the check so the list is current
-      const check = await fetch(base + '/api/settings/data-check')
-      const next = await check.json().catch(() => ({}))
-      if (check.ok) setResult({ ...next, last_fix: d })
-      else setResult((prev) => ({ ...(prev || {}), last_fix: d }))
+      await applyFixResult('/api/settings/data-check/fix', 'Fix')
     } catch (e) {
       setError(e.message || 'Fix failed')
     } finally {
       setFixBusy(false)
+    }
+  }
+
+  const findWithGrok = async () => {
+    setGrokBusy(true)
+    setError('')
+    try {
+      await applyFixResult('/api/settings/data-check/fix-grok', 'Grok lookup')
+    } catch (e) {
+      setError(e.message || 'Grok lookup failed')
+    } finally {
+      setGrokBusy(false)
     }
   }
 
@@ -260,22 +276,28 @@ function DataTab({ base }) {
       <section className="space-y-3 border-t border-slate-200 dark:border-slate-700 pt-4">
         <h3 className="text-sm font-semibold">Data check</h3>
         <p className="text-sm text-slate-500">
-          Find places with no map coordinates. Click a place to edit it. Fix tries postcode or name lookup.
+          Find places with no map coordinates. Click a place to edit it. Fix uses postcodes.io; Find with Grok asks Grok for latitude and longitude.
         </p>
         <div className="flex flex-wrap gap-2">
-          <Button onClick={runCheck} disabled={busy || fixBusy}>
+          <Button onClick={runCheck} disabled={busy || fixBusy || grokBusy}>
             {busy ? 'Checking…' : 'Check data'}
           </Button>
           {missing.length > 0 && (
-            <Button variant="secondary" onClick={fixMissing} disabled={busy || fixBusy}>
-              {fixBusy ? 'Fixing…' : `Fix ${missing.length} missing location${missing.length === 1 ? '' : 's'}`}
-            </Button>
+            <>
+              <Button variant="secondary" onClick={fixMissing} disabled={busy || fixBusy || grokBusy}>
+                {fixBusy ? 'Fixing…' : `Fix ${missing.length} missing location${missing.length === 1 ? '' : 's'}`}
+              </Button>
+              <Button variant="secondary" onClick={findWithGrok} disabled={busy || fixBusy || grokBusy}>
+                {grokBusy ? 'Asking Grok…' : `Find with Grok (${missing.length})`}
+              </Button>
+            </>
           )}
         </div>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {result?.last_fix && (
           <div className="space-y-2">
             <p className="text-sm text-slate-500">
+              {result.last_fix.method === 'grok' ? 'Grok: ' : ''}
               Fixed {result.last_fix.fixed || 0}
               {(result.last_fix.still_missing || 0) > 0 ? `, ${result.last_fix.still_missing} still missing` : ''}.
             </p>
@@ -295,12 +317,21 @@ function DataTab({ base }) {
                         </span>
                       </div>
                       <div className="text-xs text-slate-500">
-                        Postcode: {d.postcode || '(none)'}
+                        {d.fixed && d.latitude != null && d.longitude != null
+                          ? `lat ${d.latitude}, lon ${d.longitude}`
+                          : null}
+                        {d.postcode ? ` · Postcode: ${d.postcode}` : ''}
                         {d.postcode_query ? ` → queried as ${d.postcode_query}` : ''}
+                        {d.notes ? ` · ${d.notes}` : ''}
                       </div>
                       {d.postcodes_io && (
                         <pre className="text-[10px] leading-snug bg-slate-50 dark:bg-slate-800 rounded p-2 overflow-x-auto whitespace-pre-wrap break-all">
                           {JSON.stringify(d.postcodes_io, null, 2)}
+                        </pre>
+                      )}
+                      {d.grok && (
+                        <pre className="text-[10px] leading-snug bg-slate-50 dark:bg-slate-800 rounded p-2 overflow-x-auto whitespace-pre-wrap break-all">
+                          {JSON.stringify(d.grok, null, 2)}
                         </pre>
                       )}
                     </button>

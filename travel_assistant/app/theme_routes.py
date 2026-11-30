@@ -278,6 +278,166 @@ def register_routes(_app, _templates, deps: dict):
             "details": details,
         }
 
+    @app.post("/api/settings/data-check/fix-grok")
+    async def api_settings_data_check_fix_grok():
+        """Ask Grok for latitude/longitude for places still missing a map location."""
+        import asyncio
+        import urllib.request
+        import urllib.error
+
+        key = grok_key() if callable(grok_key) else None
+        if not key:
+            raise HTTPException(
+                status_code=400,
+                detail="Add an xAI API key in Settings → xAI API key first",
+            )
+
+        async with get_db() as db:
+            rows = await (await db.execute(
+                """SELECT l.id, l.name, l.city, l.postcode, l.address, l.url,
+                          l.latitude, l.longitude, t.name as theme_name
+                   FROM locations l
+                   LEFT JOIN themes t ON t.id = l.theme_id
+                   ORDER BY l.id"""
+            )).fetchall()
+
+        missing = [dict(r) for r in rows if _coords_missing(r["latitude"], r["longitude"])]
+        if not missing:
+            return {"ok": True, "fixed": 0, "still_missing": 0, "checked": 0, "details": []}
+
+        places_payload = [
+            {
+                "id": r["id"],
+                "name": r["name"] or "",
+                "city": r["city"] or "",
+                "postcode": r["postcode"] or "",
+                "address": r["address"] or "",
+                "url": r["url"] or "",
+                "category": r["theme_name"] or "",
+            }
+            for r in missing
+        ]
+        prompt = (
+            "Find the real-world location for each place. Prefer the UK when the name/postcode looks British. "
+            "Reply with JSON only, no markdown: "
+            '{"places":[{"id":0,"latitude":0.0,"longitude":0.0,"postcode":"","city":"","notes":""}]}. '
+            "latitude and longitude must be WGS84 decimal degrees. "
+            "If you cannot locate a place confidently, set latitude and longitude to null. "
+            "Include every id from the input. Places:\n"
+            + json.dumps(places_payload, ensure_ascii=False)
+        )
+        payload = json.dumps({
+            "model": "grok-4.7",
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "Reply with one JSON object only. Coordinates must be accurate when known."},
+                {"role": "user", "content": prompt},
+            ],
+        }).encode()
+
+        def _call():
+            req = urllib.request.Request(
+                "https://api.x.ai/v1/chat/completions",
+                data=payload,
+                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.loads(resp.read().decode())
+
+        try:
+            data = await asyncio.to_thread(_call)
+            content_text = data["choices"][0]["message"]["content"]
+            jm = re.search(r"\{.*\}", content_text, re.S)
+            parsed = json.loads(jm.group(0)) if jm else {}
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", "ignore")[:300]
+            raise HTTPException(status_code=400, detail="Grok call failed: " + str(e) + " " + err)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail="Grok call failed: " + str(e))
+
+        by_id = {}
+        for item in (parsed.get("places") or []):
+            if not isinstance(item, dict):
+                continue
+            try:
+                pid = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            by_id[pid] = item
+
+        fixed = 0
+        still = 0
+        details = []
+        for r in missing:
+            item = by_id.get(r["id"]) or {}
+            lat = lon = None
+            try:
+                if item.get("latitude") not in (None, ""):
+                    lat = float(item.get("latitude"))
+                if item.get("longitude") not in (None, ""):
+                    lon = float(item.get("longitude"))
+            except (TypeError, ValueError):
+                lat = lon = None
+            # Reject null island / nonsense
+            if lat is not None and lon is not None and abs(lat) < 1e-6 and abs(lon) < 1e-6:
+                lat = lon = None
+            if lat is not None and (lat < -90 or lat > 90):
+                lat = lon = None
+            if lon is not None and (lon < -180 or lon > 180):
+                lat = lon = None
+
+            pc = (item.get("postcode") or "").strip() or (r["postcode"] or "").strip()
+            pc_nospace = re.sub(r"\s+", "", pc.upper()) if pc else ""
+            pc_stored = (f"{pc_nospace[:-3]} {pc_nospace[-3:]}" if len(pc_nospace) >= 5 else pc_nospace) or pc
+            city = (item.get("city") or "").strip() or (r["city"] or "").strip()
+
+            entry = {
+                "id": r["id"],
+                "name": r["name"] or "",
+                "postcode": pc,
+                "postcode_query": "",
+                "source": "grok" if lat is not None and lon is not None else None,
+                "latitude": lat,
+                "longitude": lon,
+                "grok": item,
+                "notes": (item.get("notes") or "").strip(),
+            }
+            if lat is not None and lon is not None:
+                async with get_db() as db:
+                    await db.execute(
+                        """UPDATE locations SET
+                             latitude = ?,
+                             longitude = ?,
+                             postcode = CASE
+                               WHEN COALESCE(?, '') != '' THEN ?
+                               ELSE postcode
+                             END,
+                             city = CASE
+                               WHEN COALESCE(city, '') = '' AND COALESCE(?, '') != '' THEN ?
+                               ELSE city
+                             END,
+                             updated_at = CURRENT_TIMESTAMP
+                           WHERE id = ?""",
+                        (lat, lon, pc_stored, pc_stored, city, city, r["id"]),
+                    )
+                    await db.commit()
+                fixed += 1
+                entry["fixed"] = True
+            else:
+                still += 1
+                entry["fixed"] = False
+            details.append(entry)
+
+        return {
+            "ok": True,
+            "fixed": fixed,
+            "still_missing": still,
+            "checked": len(details),
+            "details": details,
+            "method": "grok",
+        }
+
     @app.post("/api/settings/home")
     async def api_settings_home(request: Request):
         body = await request.json()
