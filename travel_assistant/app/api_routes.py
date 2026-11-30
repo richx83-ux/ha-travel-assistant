@@ -1075,6 +1075,21 @@ def register_routes(_app, _templates, deps: dict):
             matches.append({"name": name, "matched_place": matched, "location_id": matched["id"] if matched else None})
         return {"ok": True, "matches": matches}
 
+    @app.post("/api/command/lookup-place")
+    async def api_command_lookup_place(request: Request):
+        """Look up website / notes / picture candidates for a new place (same as Add from link)."""
+        body = await request.json()
+        name = (body.get("name") or "").strip()
+        if not name and not (body.get("url") or "").strip():
+            raise HTTPException(status_code=400, detail="Name or URL required")
+        looked = await _lookup_place_like_from_link(
+            name,
+            city=(body.get("city") or "").strip(),
+            postcode=(body.get("postcode") or "").strip(),
+            url=(body.get("url") or "").strip(),
+        )
+        return {"ok": True, **looked}
+
     def _order_nearest_from(start: dict, places: list[dict]) -> list[dict]:
         """Nearest-neighbour path starting from start (fallback when Grok ordering fails)."""
         try:
@@ -1653,18 +1668,17 @@ def register_routes(_app, _templates, deps: dict):
                             (geo.get("latitude"), geo.get("longitude"), pc, city or geo.get("city") or "", place_id),
                         )
                 else:
-                    # New hotels go through the same lookup as Add from link
-                    # (website + notes + pictures) so the place card is complete.
+                    # Prefer fields chosen in the Grok preview (incl. picked picture).
+                    # Only re-lookup hotels when the UI did not already enrich them.
                     website = (p.get("url") or "").strip()
                     image_url = (p.get("image_url") or "").strip()
-                    if is_hotel and (not image_url or not website or not notes or not pc):
+                    already_looked = bool(p.get("lookup_done")) or bool(image_url)
+                    if is_hotel and not already_looked and (not website or not notes or not pc):
                         looked = await _lookup_place_like_from_link(
                             name, city=city, postcode=pc, url=website
                         )
                         if looked.get("url") and not website:
                             website = looked["url"]
-                        if looked.get("image_url") and not image_url:
-                            image_url = looked["image_url"]
                         if looked.get("postcode") and not pc:
                             pc = looked["postcode"]
                         if looked.get("city") and not city:
@@ -1672,6 +1686,7 @@ def register_routes(_app, _templates, deps: dict):
                         if looked.get("notes"):
                             notes = (notes + "\n" + looked["notes"]).strip() if notes else looked["notes"]
                             notes = notes[:500]
+                        # Do not auto-pick a picture — the preview UI asks the user
 
                     geo = {}
                     if pc and geocode_postcode:

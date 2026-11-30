@@ -73,6 +73,68 @@ export default function NewTripGrok({ base = '', onClose, onCreated }) {
     }
   }
 
+  const patchPlace = (index, patch) => {
+    setPlan((p) => {
+      if (!p) return p
+      const places = p.places.map((place, i) => (i === index ? { ...place, ...patch } : place))
+      return { ...p, places }
+    })
+  }
+
+  const lookupNewHotel = async (index, place) => {
+    if (!place?.is_accommodation || place.matched_place || !(place.name || '').trim()) return
+    patchPlace(index, { lookup_busy: true, lookup_error: '' })
+    try {
+      const r = await fetch(base + '/api/command/lookup-place', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: place.name,
+          city: place.city || '',
+          postcode: place.postcode || '',
+          url: place.url || '',
+        }),
+      })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(d.detail || `Lookup failed (${r.status})`)
+      patchPlace(index, {
+        lookup_busy: false,
+        lookup_done: true,
+        lookup_images: d.images || [],
+        url: d.url || place.url || '',
+        notes: place.notes || d.notes || '',
+        city: place.city || d.city || '',
+        postcode: place.postcode || d.postcode || '',
+        // Keep any picture the user already picked; otherwise wait for a click
+        image_url: place.image_url || '',
+      })
+    } catch (e) {
+      patchPlace(index, {
+        lookup_busy: false,
+        lookup_done: true,
+        lookup_images: place.lookup_images || [],
+        lookup_error: e.message || 'Could not look up that hotel',
+      })
+    }
+  }
+
+  // Unmatched hotels: look up website/pictures like Add from link, then ask the user to pick
+  useEffect(() => {
+    if (!plan || step !== 'pick') return
+    plan.places.forEach((place, index) => {
+      if (
+        place.is_accommodation
+        && !place.matched_place
+        && (place.name || '').trim()
+        && !place.lookup_done
+        && !place.lookup_busy
+      ) {
+        lookupNewHotel(index, place)
+      }
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plan, step, base])
+
   const rematchPlace = async (index, name) => {
     try {
       const r = await fetch(base + '/api/command/match-places', {
@@ -82,10 +144,24 @@ export default function NewTripGrok({ base = '', onClose, onCreated }) {
       })
       const d = await r.json().catch(() => ({}))
       const matched = d.matches?.[0]?.matched_place || null
+      let nextPlace = null
       setPlan((p) => {
-        const places = p.places.map((place, i) => (i === index ? applyMatch({ ...place, name }, matched) : place))
+        const places = p.places.map((place, i) => {
+          if (i !== index) return place
+          nextPlace = applyMatch({
+            ...place,
+            name,
+            lookup_images: [],
+            lookup_done: false,
+            lookup_busy: false,
+            image_url: matched ? (matched.image_url || '') : '',
+            url: matched ? (place.url || '') : '',
+          }, matched)
+          return nextPlace
+        })
         return { ...p, places }
       })
+      // useEffect will start lookup for unmatched hotels once lookup_done is false
     } catch (e) {
       // Leave the current match state alone if lookup fails
     }
@@ -97,15 +173,18 @@ export default function NewTripGrok({ base = '', onClose, onCreated }) {
         if (i !== index) return place
         const next = { ...place, [field]: value }
         if (field === 'name') {
-          // Clear stale match until blur rematch runs
+          // Clear stale match until blur rematch runs (lookup resets there too)
           next.location_id = null
           next.matched_place = null
         }
         if (field === 'is_accommodation') {
           const hotelCat = categories.find((c) => /hotel|accommodation/i.test(c.name || ''))
           const activities = categories.find((c) => (c.name || '').toLowerCase() === 'activities')
-          if (value) next.category = hotelCat?.name || next.category || 'Hotels'
-          else if (!next.category || /hotel|accommodation/i.test(next.category)) {
+          if (value) {
+            next.category = hotelCat?.name || next.category || 'Hotels'
+            next.lookup_done = false
+            next.lookup_busy = false
+          } else if (!next.category || /hotel|accommodation/i.test(next.category)) {
             next.category = activities?.name || 'Activities'
           }
         }
@@ -164,9 +243,14 @@ export default function NewTripGrok({ base = '', onClose, onCreated }) {
           day_number: dayNumbers[0],
           day_numbers: dayNumbers,
           notes: p.notes || '',
+          url: p.url || '',
+          image_url: matched?.image_url || p.image_url || '',
           miles_from_hotel: p.miles_from_hotel,
           location_id: matched?.id || (matched ? p.location_id : null) || null,
           matched_place: matched,
+          lookup_images: [],
+          lookup_busy: false,
+          lookup_done: false,
         }
       })
       setPlan({
@@ -332,6 +416,20 @@ export default function NewTripGrok({ base = '', onClose, onCreated }) {
     if (!plan) return
     if (!(plan.trip?.name || '').trim()) {
       setError('Give the trip a name.')
+      return
+    }
+    const pendingHotel = (plan.places || []).find(
+      (p) => p.is_accommodation && !p.matched_place && p.lookup_busy,
+    )
+    if (pendingHotel) {
+      setError('Still looking up hotel pictures — wait a moment, then try again.')
+      return
+    }
+    const needsPicture = (plan.places || []).find(
+      (p) => p.is_accommodation && !p.matched_place && (p.lookup_images || []).length > 0 && !p.image_url,
+    )
+    if (needsPicture) {
+      setError(`Choose a picture for ${needsPicture.name || 'the hotel'} before continuing.`)
       return
     }
     const days = buildDaysPayload()
@@ -623,6 +721,45 @@ export default function NewTripGrok({ base = '', onClose, onCreated }) {
                       <p className="text-xs text-amber-700 dark:text-amber-300">
                         No existing place found — a new one will be created on save.
                       </p>
+                    )}
+
+                    {place.is_accommodation && !place.matched_place && (
+                      <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-2">
+                        {place.lookup_busy && (
+                          <p className="text-xs text-slate-500">Looking up website and pictures…</p>
+                        )}
+                        {place.lookup_error && (
+                          <p className="text-xs text-amber-600">{place.lookup_error}</p>
+                        )}
+                        {place.image_url && (
+                          <img src={place.image_url} alt="" className="w-full h-28 object-cover rounded-lg" />
+                        )}
+                        {(place.lookup_images || []).length > 0 && (
+                          <div className="space-y-2">
+                            <div className="text-xs text-slate-500">Choose a picture</div>
+                            <div className="grid grid-cols-5 gap-2">
+                              {place.lookup_images.map((src) => (
+                                <button
+                                  key={src}
+                                  type="button"
+                                  onClick={() => patchPlace(index, { image_url: src })}
+                                  className={`rounded overflow-hidden border-2 ${
+                                    place.image_url === src
+                                      ? 'border-teal-600'
+                                      : 'border-transparent hover:border-slate-300'
+                                  }`}
+                                  disabled={busy}
+                                >
+                                  <img src={src} alt="" className="w-full h-14 object-cover" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {place.lookup_done && !(place.lookup_images || []).length && !place.lookup_busy && (
+                          <p className="text-xs text-slate-500">No pictures found for this hotel.</p>
+                        )}
+                      </div>
                     )}
 
                     <div className="flex gap-2">
