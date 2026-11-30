@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import Button from './Button'
 import Input from './Input'
 import ImageUpload from './ImageUpload'
+import PlaceDetail from './PlaceDetail'
 
 // One page per setting. The list on the left is grouped only to make it easy to scan.
 const GROUPS = ['Places', 'Trips', 'App']
@@ -191,6 +192,7 @@ function DataTab({ base }) {
   const [fixBusy, setFixBusy] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState(null)
+  const [viewPlace, setViewPlace] = useState(null)
 
   const runCheck = async () => {
     setBusy(true)
@@ -227,6 +229,24 @@ function DataTab({ base }) {
     }
   }
 
+  const openPlace = async (place) => {
+    if (!place?.id) return
+    setViewPlace({
+      id: place.id,
+      name: place.name || `Place #${place.id}`,
+      city: place.city || '',
+      postcode: place.postcode || '',
+      theme_name: place.theme_name || '',
+      latitude: place.latitude,
+      longitude: place.longitude,
+    })
+    try {
+      const r = await fetch(base + '/api/places/' + place.id)
+      const full = await r.json().catch(() => null)
+      if (r.ok && full) setViewPlace(full)
+    } catch (_) { /* keep the stub card */ }
+  }
+
   const missing = result?.missing_locations || []
 
   return (
@@ -240,7 +260,7 @@ function DataTab({ base }) {
       <section className="space-y-3 border-t border-slate-200 dark:border-slate-700 pt-4">
         <h3 className="text-sm font-semibold">Data check</h3>
         <p className="text-sm text-slate-500">
-          Find places with no map coordinates. Fix tries postcode or name lookup for those places.
+          Find places with no map coordinates. Click a place to edit it. Fix tries postcode or name lookup.
         </p>
         <div className="flex flex-wrap gap-2">
           <Button onClick={runCheck} disabled={busy || fixBusy}>
@@ -262,22 +282,28 @@ function DataTab({ base }) {
             {(result.last_fix.details || []).length > 0 && (
               <ul className="divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
                 {result.last_fix.details.map((d) => (
-                  <li key={d.id} className="px-3 py-2 bg-white dark:bg-slate-900 text-sm space-y-1">
-                    <div className="font-medium">
-                      {d.name || `Place #${d.id}`}
-                      <span className={`ml-2 text-xs ${d.fixed ? 'text-emerald-600' : 'text-amber-600'}`}>
-                        {d.fixed ? `fixed via ${d.source}` : 'not fixed'}
-                      </span>
-                    </div>
-                    <div className="text-xs text-slate-500">
-                      Postcode: {d.postcode || '(none)'}
-                      {d.postcode_query ? ` → queried as ${d.postcode_query}` : ''}
-                    </div>
-                    {d.postcodes_io && (
-                      <pre className="text-[10px] leading-snug bg-slate-50 dark:bg-slate-800 rounded p-2 overflow-x-auto whitespace-pre-wrap break-all">
-                        {JSON.stringify(d.postcodes_io, null, 2)}
-                      </pre>
-                    )}
+                  <li key={d.id}>
+                    <button
+                      type="button"
+                      onClick={() => openPlace(d)}
+                      className="w-full text-left px-3 py-2 bg-white dark:bg-slate-900 text-sm space-y-1 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <div className="font-medium">
+                        {d.name || `Place #${d.id}`}
+                        <span className={`ml-2 text-xs ${d.fixed ? 'text-emerald-600' : 'text-amber-600'}`}>
+                          {d.fixed ? `fixed via ${d.source}` : 'not fixed'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Postcode: {d.postcode || '(none)'}
+                        {d.postcode_query ? ` → queried as ${d.postcode_query}` : ''}
+                      </div>
+                      {d.postcodes_io && (
+                        <pre className="text-[10px] leading-snug bg-slate-50 dark:bg-slate-800 rounded p-2 overflow-x-auto whitespace-pre-wrap break-all">
+                          {JSON.stringify(d.postcodes_io, null, 2)}
+                        </pre>
+                      )}
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -291,20 +317,26 @@ function DataTab({ base }) {
             ) : (
               <>
                 <p className="text-sm text-amber-700 dark:text-amber-300">
-                  {missing.length} place{missing.length === 1 ? '' : 's'} missing a location
+                  {missing.length} place{missing.length === 1 ? '' : 's'} missing a location — click to edit
                 </p>
                 <ul className="divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
                   {missing.map((p) => (
-                    <li key={p.id} className="px-3 py-2 bg-white dark:bg-slate-900 text-sm">
-                      <div className="font-medium">{p.name || `Place #${p.id}`}</div>
-                      <div className="text-xs text-slate-500">
-                        {[p.theme_name, p.city, p.postcode].filter(Boolean).join(' · ') || 'No address details'}
-                        {p.postcode && p.postcode_normalised && p.postcode !== p.postcode_normalised
-                          ? ` → ${p.postcode_normalised}`
-                          : ''}
-                        {!p.postcode ? ' · no postcode' : ''}
-                        {` · lat=${p.latitude ?? 'null'} lon=${p.longitude ?? 'null'}`}
-                      </div>
+                    <li key={p.id}>
+                      <button
+                        type="button"
+                        onClick={() => openPlace(p)}
+                        className="w-full text-left px-3 py-2 bg-white dark:bg-slate-900 text-sm hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <div className="font-medium text-brand-700 dark:text-brand-400">{p.name || `Place #${p.id}`}</div>
+                        <div className="text-xs text-slate-500">
+                          {[p.theme_name, p.city, p.postcode].filter(Boolean).join(' · ') || 'No address details'}
+                          {p.postcode && p.postcode_normalised && p.postcode !== p.postcode_normalised
+                            ? ` → ${p.postcode_normalised}`
+                            : ''}
+                          {!p.postcode ? ' · no postcode' : ''}
+                          {` · lat=${p.latitude ?? 'null'} lon=${p.longitude ?? 'null'}`}
+                        </div>
+                      </button>
                     </li>
                   ))}
                 </ul>
@@ -313,6 +345,26 @@ function DataTab({ base }) {
           </div>
         )}
       </section>
+
+      {viewPlace && (
+        <PlaceDetail
+          place={viewPlace}
+          onClose={() => setViewPlace(null)}
+          onSaved={(updated) => {
+            setViewPlace(null)
+            if (updated?._deleted) {
+              setResult((prev) => {
+                if (!prev) return prev
+                const missing_locations = (prev.missing_locations || []).filter((p) => p.id !== updated.id)
+                return { ...prev, missing_locations, count: missing_locations.length }
+              })
+            } else {
+              runCheck()
+            }
+            window.dispatchEvent(new Event('ta-data-changed'))
+          }}
+        />
+      )}
     </div>
   )
 }
